@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Sandcastles -- How OS Sandboxing Works</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1f2430;
+    --border: #2c3344;
+    --text: #e6ebf5;
+    --muted: #93a0b8;
+    --accent: #5da9ff;
+    --accent-bg: rgba(93, 169, 255, 0.14);
+    --ok: #46d986;
+    --ok-bg: rgba(70, 217, 134, 0.14);
+    --deny: #ff6b6b;
+    --deny-bg: rgba(255, 107, 107, 0.14);
+    --warn: #f4c152;
+    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+    padding: 32px 20px 64px;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+  h2 { margin: 36px 0 12px; font-size: 19px; letter-spacing: -0.01em; }
+  p { color: var(--muted); margin: 0 0 14px; }
+  code {
+    font-family: var(--mono);
+    font-size: 13px;
+    background: var(--panel-2);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text);
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    margin-top: 16px;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .label {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin: 12px 0 8px;
+  }
+  button {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  button:hover { border-color: var(--accent); }
+  button.active {
+    background: var(--accent-bg);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .svg-box {
+    background: #12151c;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    overflow-x: auto;
+  }
+  svg { display: block; width: 100%; height: auto; }
+  .verdict {
+    margin-top: 14px;
+    padding: 14px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 14px;
+  }
+  .verdict.allow { border-color: var(--ok); background: var(--ok-bg); }
+  .verdict.deny { border-color: var(--deny); background: var(--deny-bg); }
+  .verdict strong { font-family: var(--mono); }
+  pre {
+    margin: 10px 0 0;
+    padding: 12px 14px;
+    background: #0b0d12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: #c8d3e8;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 10px;
+    font-size: 13.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 600; }
+  .pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.deny { background: var(--deny-bg); color: var(--deny); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Sandcastles -- How OS Sandboxing Works</h1>
+  <p>Pick a <code>SandboxProfile</code> and fire a hostile or benign action from the locked worker to see how the XNU kernel (macOS Seatbelt / MACF) either returns <code>EPERM</code> or routes through the <code>elrio</code> broker over <code>vexspoke</code>.</p>
+
+  <div class="card">
+    <div class="label">1. Choose SandboxProfile</div>
+    <div class="controls" id="profile-btns">
+      <button data-profile="WEB_CONTENT" class="active">WEB_CONTENT</button>
+      <button data-profile="IMAGE_DECODER">IMAGE_DECODER</button>
+      <button data-profile="REQUEST_SERVER">REQUEST_SERVER</button>
+      <button data-profile="CUSTOM_TMP">CUSTOM + FS_READ_TMP</button>
+    </div>
+
+    <div class="label">2. Fire an Action from the Locked Worker</div>
+    <div class="controls" id="action-btns">
+      <button data-action="COMPUTE" class="active">Pure Compute (RAM)</button>
+      <button data-action="PASSWD">open("/etc/passwd")</button>
+      <button data-action="READ_TMP">open("/tmp", O_RDONLY)</button>
+      <button data-action="WRITE_TMP">open("/tmp/evil", O_CREAT)</button>
+      <button data-action="SOCKET">socket(AF_INET, SOCK_STREAM)</button>
+      <button data-action="IPC">Send frame over vexspoke</button>
+    </div>
+
+    <div class="svg-box">
+      <svg viewBox="0 0 820 280" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+            <path d="M 1 1.5 L 8 5 L 1 8.5" fill="none" stroke="#6d7890" stroke-width="1.6" stroke-linecap="round"/>
+          </marker>
+          <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+            <path d="M 1 1.5 L 8 5 L 1 8.5" fill="none" stroke="#46d986" stroke-width="1.8" stroke-linecap="round"/>
+          </marker>
+          <marker id="arrow-deny" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+            <path d="M 1 1.5 L 8 5 L 1 8.5" fill="none" stroke="#ff6b6b" stroke-width="1.8" stroke-linecap="round"/>
+          </marker>
+        </defs>
+
+        <!-- Row 1: Worker -> Kernel Hook -> Syscall Result -->
+        <rect id="n-worker" x="24" y="26" width="210" height="82" rx="16" fill="#192942" stroke="#5da9ff" stroke-width="1.5"/>
+        <text x="129" y="59" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="600">Locked Worker</text>
+        <text id="t-worker-sub" x="129" y="82" text-anchor="middle" fill="#9cc6ff" font-size="12.5" font-family="ui-monospace, monospace">WEB_CONTENT</text>
+
+        <line id="e-worker-kernel" x1="242" y1="67" x2="306" y2="67" stroke="#6d7890" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrow-muted)"/>
+
+        <rect id="n-kernel" x="314" y="26" width="210" height="82" rx="16" fill="#1f2430" stroke="#475168" stroke-width="1.5"/>
+        <text x="419" y="59" text-anchor="middle" fill="#e6ebf5" font-size="15" font-weight="600">XNU Kernel (MACF)</text>
+        <text x="419" y="82" text-anchor="middle" fill="#93a0b8" font-size="12.5" font-family="ui-monospace, monospace">Sandbox.kext hooks</text>
+
+        <line id="e-kernel-result" x1="532" y1="67" x2="596" y2="67" stroke="#6d7890" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrow-muted)"/>
+
+        <rect id="n-result" x="604" y="26" width="192" height="82" rx="16" fill="#1f2430" stroke="#475168" stroke-width="1.5"/>
+        <text id="t-result-title" x="700" y="59" text-anchor="middle" fill="#e6ebf5" font-size="15" font-weight="600">Syscall Result</text>
+        <text id="t-result-sub" x="700" y="82" text-anchor="middle" fill="#93a0b8" font-size="12.5" font-family="ui-monospace, monospace">ready</text>
+
+        <!-- Vertical IPC path: Worker -> Broker -->
+        <line id="e-worker-broker" x1="129" y1="116" x2="129" y2="168" stroke="#6d7890" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrow-muted)"/>
+        <rect x="69" y="132" width="120" height="22" rx="11" fill="#1f2430" stroke="#394256"/>
+        <text x="129" y="147" text-anchor="middle" fill="#c8d3e8" font-size="12" font-family="ui-monospace, monospace">vexspoke IPC</text>
+
+        <!-- Row 2: Broker -> OS Resources -->
+        <rect id="n-broker" x="24" y="176" width="210" height="82" rx="16" fill="#1f2430" stroke="#475168" stroke-width="1.5"/>
+        <text x="129" y="209" text-anchor="middle" fill="#e6ebf5" font-size="15" font-weight="600">Broker (elrio)</text>
+        <text x="129" y="232" text-anchor="middle" fill="#93a0b8" font-size="12.5" font-family="ui-monospace, monospace">policy + window owner</text>
+
+        <line id="e-broker-os" x1="242" y1="217" x2="306" y2="217" stroke="#6d7890" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrow-muted)"/>
+
+        <rect id="n-os" x="314" y="176" width="210" height="82" rx="16" fill="#1f2430" stroke="#475168" stroke-width="1.5"/>
+        <text x="419" y="209" text-anchor="middle" fill="#e6ebf5" font-size="15" font-weight="600">OS Resources</text>
+        <text x="419" y="232" text-anchor="middle" fill="#93a0b8" font-size="12.5" font-family="ui-monospace, monospace">GPU / WindowServer / Disk</text>
+
+        <!-- Policy note box -->
+        <rect x="556" y="176" width="240" height="82" rx="12" fill="#141821" stroke="#2c3344"/>
+        <text x="572" y="202" fill="#93a0b8" font-size="12" font-weight="600">KEY INVARIANT</text>
+        <text x="572" y="223" fill="#c8d3e8" font-size="12.5">Pre-opened fds survive lock;</text>
+        <text x="572" y="242" fill="#c8d3e8" font-size="12.5">scrubFds() runs BEFORE lockSelf().</text>
+      </svg>
+    </div>
+
+    <div id="verdict" class="verdict allow"></div>
+    <pre id="seatbelt-code"></pre>
+  </div>
+
+  <h2>How the 3 Operating Systems Enforce the Same Policy</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Platform</th>
+          <th>Kernel Mechanism</th>
+          <th>How sandcastles locks the child</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>macOS</strong> (active V1)</td>
+          <td><code>Seatbelt</code> via XNU MACF (<code>Sandbox.kext</code>)</td>
+          <td>Child calls <code>SandboxProcess_scrubFds()</code> then <code>sandbox_init("(version 1)(deny default)...")</code>. Irreversible; cannot be nested.</td>
+        </tr>
+        <tr>
+          <td><strong>Linux</strong> (planned)</td>
+          <td><code>Landlock LSM</code> + <code>seccomp-bpf</code></td>
+          <td>Landlock restricts directory/file objects without root; seccomp-bpf filters raw syscall numbers in kernel space.</td>
+        </tr>
+        <tr>
+          <td><strong>Windows</strong> (planned)</td>
+          <td><code>AppContainer</code> + <code>Job Object</code></td>
+          <td>Child runs at Low/Untrusted Integrity with stripped token + memory/process caps; broker proxies allowed actions over IPC.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Permission Matrix (Live in <code>sandcastles_test.c</code>)</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Action</th>
+          <th>WEB_CONTENT</th>
+          <th>IMAGE_DECODER</th>
+          <th>REQUEST_SERVER</th>
+          <th>CUSTOM + FS_READ_TMP</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Pure Compute (RAM)</td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+        </tr>
+        <tr>
+          <td><code>open("/etc/passwd")</code></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+        </tr>
+        <tr>
+          <td><code>open("/tmp", O_RDONLY)</code></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+        </tr>
+        <tr>
+          <td><code>open("/tmp/evil", O_CREAT)</code></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+        </tr>
+        <tr>
+          <td><code>socket(AF_INET, ...)</code></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill deny">EPERM</span></td>
+        </tr>
+        <tr>
+          <td>Pre-opened <code>vexspoke</code> IPC</td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+          <td><span class="pill ok">ALLOW</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+const PROFILES = {
+  WEB_CONTENT: {
+    sbpl: '(version 1)\n(deny default)\n(allow sysctl-read)',
+    net: false,
+    readTmp: false,
+    note: 'Zero filesystem, zero network. Only RAM compute and pre-opened vexspoke IPC.'
+  },
+  IMAGE_DECODER: {
+    sbpl: '(version 1)\n(deny default)\n(allow sysctl-read)\n;; plus maxPages = 256 arena ceiling',
+    net: false,
+    readTmp: false,
+    note: 'Same deny-default kernel lock as WEB_CONTENT, plus a hard 256-page arena ceiling against decompression bombs.'
+  },
+  REQUEST_SERVER: {
+    sbpl: '(version 1)\n(deny default)\n(allow sysctl-read)\n(allow network-outbound)',
+    net: true,
+    readTmp: false,
+    note: 'Can open outbound network sockets, but still blocked from reading /etc/passwd or writing local files.'
+  },
+  CUSTOM_TMP: {
+    sbpl: '(version 1)\n(deny default)\n(allow sysctl-read)\n(allow file-read* (subpath "/tmp") (subpath "/private/tmp"))',
+    net: false,
+    readTmp: true,
+    note: 'Read-only access scoped strictly to /tmp; writes to /tmp and reads outside /tmp still fail with EPERM.'
+  }
+};
+
+let currentProfile = 'WEB_CONTENT';
+let currentAction = 'COMPUTE';
+
+function evaluate(profileKey, actionKey) {
+  const p = PROFILES[profileKey];
+  if (actionKey === 'COMPUTE') {
+    return {
+      ok: true, path: 'compute', title: 'Allowed (Userland)', sub: 'no syscall needed',
+      msg: '<strong>ALLOWED:</strong> Pure CPU/RAM work inside the worker never crosses a blocked kernel hook.'
+    };
+  }
+  if (actionKey === 'IPC') {
+    return {
+      ok: true, path: 'ipc', title: 'Broker Mediated', sub: 'pre-opened fd',
+      msg: '<strong>ALLOWED VIA BROKER:</strong> The vexspoke channel was opened before <code>SandboxProcess_lockSelf()</code>. The broker validates every message before touching GPU or disk.'
+    };
+  }
+  if (actionKey === 'PASSWD') {
+    return {
+      ok: false, path: 'kernel', title: 'BLOCKED (EPERM)', sub: 'file-read-data denied',
+      msg: '<strong>BLOCKED (EPERM):</strong> XNU MACF intercepts <code>open("/etc/passwd")</code> inside <code>Sandbox.kext</code> and rejects it under <code>(deny default)</code>.'
+    };
+  }
+  if (actionKey === 'READ_TMP') {
+    if (p.readTmp) {
+      return {
+        ok: true, path: 'kernel', title: 'ALLOWED (fd)', sub: 'matched /tmp rule',
+        msg: '<strong>ALLOWED:</strong> Matches explicit <code>(allow file-read* (subpath "/tmp") (subpath "/private/tmp"))</code> grant.'
+      };
+    }
+    return {
+      ok: false, path: 'kernel', title: 'BLOCKED (EPERM)', sub: 'no /tmp grant',
+      msg: '<strong>BLOCKED (EPERM):</strong> Profile does not grant <code>SANDBOX_CAP_FS_READ_TMP</code>; kernel rejects the open.'
+    };
+  }
+  if (actionKey === 'WRITE_TMP') {
+    return {
+      ok: false, path: 'kernel', title: 'BLOCKED (EPERM)', sub: 'file-write denied',
+      msg: '<strong>BLOCKED (EPERM):</strong> Even with <code>FS_READ_TMP</code>, no profile grants write access. Kernel denies creation with <code>EPERM</code>.'
+    };
+  }
+  if (actionKey === 'SOCKET') {
+    if (p.net) {
+      return {
+        ok: true, path: 'kernel', title: 'ALLOWED (sock)', sub: 'network-outbound ok',
+        msg: '<strong>ALLOWED:</strong> <code>REQUEST_SERVER</code> grants <code>SANDBOX_CAP_NET_OUTBOUND</code>, so <code>socket()</code> succeeds while filesystem remains locked.'
+      };
+    }
+    return {
+      ok: false, path: 'kernel', title: 'BLOCKED (EPERM)', sub: 'network denied',
+      msg: '<strong>BLOCKED (EPERM):</strong> <code>(deny default)</code> blocks <code>socket(AF_INET, ...)</code> at the MACF hook before any packet can leave.'
+    };
+  }
+}
+
+function render() {
+  const p = PROFILES[currentProfile];
+  const r = evaluate(currentProfile, currentAction);
+
+  document.getElementById('t-worker-sub').textContent = currentProfile;
+  document.getElementById('t-result-title').textContent = r.title;
+  document.getElementById('t-result-sub').textContent = r.sub;
+
+  const setEdge = (id, color, marker) => {
+    const el = document.getElementById(id);
+    el.setAttribute('stroke', color);
+    el.setAttribute('marker-end', `url(#${marker})`);
+  };
+  setEdge('e-worker-kernel', '#6d7890', 'arrow-muted');
+  setEdge('e-kernel-result', '#6d7890', 'arrow-muted');
+  setEdge('e-worker-broker', '#6d7890', 'arrow-muted');
+  setEdge('e-broker-os', '#6d7890', 'arrow-muted');
+
+  const nResult = document.getElementById('n-result');
+  const nBroker = document.getElementById('n-broker');
+  const nOs = document.getElementById('n-os');
+  nResult.setAttribute('stroke', '#475168');
+  nBroker.setAttribute('stroke', '#475168');
+  nOs.setAttribute('stroke', '#475168');
+
+  if (r.path === 'ipc') {
+    setEdge('e-worker-broker', '#46d986', 'arrow-ok');
+    setEdge('e-broker-os', '#46d986', 'arrow-ok');
+    nBroker.setAttribute('stroke', '#46d986');
+    nOs.setAttribute('stroke', '#46d986');
+  } else if (r.path === 'kernel') {
+    const c = r.ok ? '#46d986' : '#ff6b6b';
+    const m = r.ok ? 'arrow-ok' : 'arrow-deny';
+    setEdge('e-worker-kernel', c, m);
+    setEdge('e-kernel-result', c, m);
+    nResult.setAttribute('stroke', c);
+  } else {
+    nResult.setAttribute('stroke', '#46d986');
+  }
+
+  const v = document.getElementById('verdict');
+  v.className = 'verdict ' + (r.ok ? 'allow' : 'deny');
+  v.innerHTML = r.msg + '<br/><span style="color:var(--muted);font-size:13px;">' + p.note + '</span>';
+
+  document.getElementById('seatbelt-code').textContent = p.sbpl;
+}
+
+document.querySelectorAll('#profile-btns button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#profile-btns button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentProfile = btn.dataset.profile;
+    render();
+  });
+});
+
+document.querySelectorAll('#action-btns button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#action-btns button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentAction = btn.dataset.action;
+    render();
+  });
+});
+
+render();
+</script>
+</body>
+</html>
